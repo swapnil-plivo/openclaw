@@ -1,0 +1,52 @@
+diff --git a/.github/labeler.yml b/.github/labeler.yml
+index 6f627e5..0980c8f 100644
+--- a/.github/labeler.yml
++++ b/.github/labeler.yml
+@@ -902,6 +902,10 @@
+   - changed-files:
+       - any-glob-to-any-file:
+           - "extensions/gradium/**"
++"extensions: plivo-speech":
++  - changed-files:
++      - any-glob-to-any-file:
++          - "extensions/plivo-speech/**"
+ "extensions: groq":
+   - changed-files:
+       - any-glob-to-any-file:
+diff --git a/docs/docs.json b/docs/docs.json
+index f6645a8..22f4c02 100644
+--- a/docs/docs.json
++++ b/docs/docs.json
+@@ -2327,6 +2327,7 @@
+                       "providers/fish-audio",
+                       "providers/gradium",
+                       "providers/inworld",
++                      "providers/plivo",
+                       "providers/senseaudio"
+                     ]
+                   },
+diff --git a/docs/providers/index.md b/docs/providers/index.md
+index ab9a344..350e23b 100644
+--- a/docs/providers/index.md
++++ b/docs/providers/index.md
+@@ -78,6 +78,7 @@ Looking for chat channel docs (WhatsApp/Telegram/Discord/Slack/Mattermost (plugi
+ - [OpenRouter](/providers/openrouter)
+ - [Particle](/providers/particle)
+ - [Perplexity (web search)](/providers/perplexity-provider)
++- [Plivo (Koyal text-to-speech)](/providers/plivo)
+ - [Poolside (Laguna)](/providers/poolside)
+ - [Qianfan](/providers/qianfan)
+ - [Qwen Cloud](/providers/qwen)
+diff --git a/docs/tools/tts.md b/docs/tools/tts.md
+index ae97d18..1adc535 100644
+--- a/docs/tools/tts.md
++++ b/docs/tools/tts.md
+@@ -228,6 +228,8 @@ keeps the old id and points at the new one.
+ - [OpenAI provider](/providers/openai)
+ - [OpenAI Audio API reference](https://platform.openai.com/docs/api-reference/audio)
+ - [OpenAI text-to-speech guide](https://platform.openai.com/docs/guides/text-to-speech)
++- [Plivo provider](/providers/plivo)
++- [Plivo Text-to-Speech API](https://plivo.com/docs/models/text-to-speech/api/stream)
+ - [speech-core](https://github.com/soniqo/speech-core)
+ - [Speech Swift](https://github.com/soniqo/speech-swift)
+ - [Volcengine TTS HTTP API](/providers/volcengine#text-to-speech)
