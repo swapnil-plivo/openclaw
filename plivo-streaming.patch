@@ -1,0 +1,410 @@
+diff --git a/extensions/voice-call/src/config.ts b/extensions/voice-call/src/config.ts
+index f3c7eee..fd065f5 100644
+--- a/extensions/voice-call/src/config.ts
++++ b/extensions/voice-call/src/config.ts
+@@ -692,10 +692,11 @@ export function validateProviderConfig(config: VoiceCallConfig) {
+     config.provider &&
+     config.provider !== "twilio" &&
+     config.provider !== "telnyx" &&
++    config.provider !== "plivo" &&
+     config.provider !== "mock"
+   ) {
+     errors.push(
+-      'plugins.entries.voice-call.config.provider must be "twilio", "telnyx", or "mock" when realtime.enabled is true',
++      'plugins.entries.voice-call.config.provider must be "twilio", "telnyx", "plivo", or "mock" when realtime.enabled is true',
+     );
+   }
+ 
+diff --git a/extensions/voice-call/src/webhook.ts b/extensions/voice-call/src/webhook.ts
+index 20bcc7d..b729b8a 100644
+--- a/extensions/voice-call/src/webhook.ts
++++ b/extensions/voice-call/src/webhook.ts
+@@ -39,6 +39,7 @@ import type { WebhookResponsePayload } from "./webhook.types.js";
+ import type { RealtimeCallHandler } from "./webhook/realtime-handler.js";
+ import {
+   acceptRealtimeInboundRequest,
++  getRealtimePlivoParams,
+   getRealtimeTwimlParams,
+ } from "./webhook/realtime-inbound-admission.js";
+ import { startStaleCallReaper } from "./webhook/stale-call-reaper.js";
+@@ -693,6 +694,50 @@ export class VoiceCallWebhookServer {
+           return this.realtimeHandler!.buildTwiMLPayload(req, realtimeParams, callSid);
+         }
+ 
++        const plivoRealtimeParams =
++          this.realtimeHandler && this.provider.name === "plivo"
++            ? getRealtimePlivoParams(ctx)
++            : null;
++        if (plivoRealtimeParams) {
++          const plivoHangup = (reason: string): WebhookResponsePayload => ({
++            statusCode: 200,
++            headers: { "Content-Type": "text/xml" },
++            body: `<?xml version="1.0" encoding="UTF-8"?>\n<Response><Hangup reason="${reason}" /></Response>`,
++          });
++          const callUuid = plivoRealtimeParams.get("CallUUID")?.trim();
++          if (!callUuid) {
++            return plivoHangup("rejected");
++          }
++          const direction = plivoRealtimeParams.get("Direction");
++          if (direction === "outbound") {
++            // Map the dial request to its CallUUID and mark the call answered
++            // before the stream token is bound to that CallUUID.
++            const parsed = this.provider.parseWebhookEvent(ctx, {
++              verifiedRequestKey: verification.verifiedRequestKey,
++            });
++            if (!isReplay) {
++              await this.processParsedEvents(parsed.events);
++            }
++          } else if (
++            !(await acceptRealtimeInboundRequest({
++              request: ctx,
++              form: plivoRealtimeParams,
++              verifiedRequestKey: verification.verifiedRequestKey,
++              config: this.config,
++              manager: this.manager,
++              provider: this.provider,
++              processEvents: (events) => this.processParsedEvents(events),
++            }))
++          ) {
++            this.logger.info("Realtime inbound Plivo call rejected before stream setup");
++            return plivoHangup("rejected");
++          }
++          this.logger.info(
++            `Serving realtime stream XML for Plivo call ${callUuid} (direction=${direction ?? "unknown"})`,
++          );
++          return this.realtimeHandler!.buildPlivoStreamPayload(req, plivoRealtimeParams, callUuid);
++        }
++
+         const parsed = this.provider.parseWebhookEvent(ctx, {
+           verifiedRequestKey: verification.verifiedRequestKey,
+         });
+diff --git a/extensions/voice-call/src/webhook/realtime-handler.ts b/extensions/voice-call/src/webhook/realtime-handler.ts
+index 2c6ee47..bc8a387 100644
+--- a/extensions/voice-call/src/webhook/realtime-handler.ts
++++ b/extensions/voice-call/src/webhook/realtime-handler.ts
+@@ -42,6 +42,7 @@ import { resolveVoiceCallPublicPathPrefix, type VoiceCallRealtimeConfig } from "
+ import type { CallManager } from "../manager.js";
+ import { REALTIME_VOICE_END_CALL_TOOL_NAME } from "../realtime-call-control.js";
+ import type { CallRecord, EndReason, NormalizedEvent, ToolHandlerContext } from "../types.js";
++import { escapeXml } from "../voice-mapping.js";
+ import type { WebhookResponsePayload } from "../webhook.types.js";
+ import { createRealtimeCallPlayback } from "./realtime-call-playback.js";
+ import {
+@@ -57,7 +58,7 @@ import {
+   limitPartialUserTranscript,
+ } from "./realtime-transcript-text.js";
+ import type { StreamDisconnectGrace } from "./stream-disconnect-grace.js";
+-import { StreamFrameAdapter } from "./stream-frame-adapter.js";
++import { StreamFrameAdapter, type StreamFrameProvider } from "./stream-frame-adapter.js";
+ 
+ type ToolHandlerFn = (
+   args: unknown,
+@@ -105,7 +106,7 @@ function withFallbackConsultQuestion(args: unknown, fallback: string | undefined
+ }
+ 
+ type StreamSessionRequest = {
+-  providerName: "twilio" | "telnyx";
++  providerName: StreamFrameProvider;
+   callId: string;
+   from?: string;
+   to?: string;
+@@ -287,6 +288,38 @@ export class RealtimeCallHandler {
+     }
+   }
+ 
++  /** Answer a Plivo call with a bidirectional, token-bound media stream. */
++  buildPlivoStreamPayload(
++    req: http.IncomingMessage,
++    params: URLSearchParams,
++    callUuid: string,
++  ): WebhookResponsePayload {
++    const previousOrigin = this.publicOrigin;
++    if (!previousOrigin) {
++      this.publicOrigin = req.headers.host ?? DEFAULT_HOST;
++    }
++    try {
++      const { streamUrl } = this.issueStreamSession({
++        providerName: "plivo",
++        callId: callUuid,
++        from: params.get("From") ?? undefined,
++        to: params.get("To") ?? undefined,
++        direction: params.get("Direction") === "outbound" ? "outbound" : "inbound",
++      });
++      const xml = `<?xml version="1.0" encoding="UTF-8"?>
++<Response>
++  <Stream bidirectional="true" keepCallAlive="true" contentType="audio/x-mulaw;rate=8000">${escapeXml(streamUrl)}</Stream>
++</Response>`;
++      return {
++        statusCode: 200,
++        headers: { "Content-Type": "text/xml" },
++        body: xml,
++      };
++    } finally {
++      this.publicOrigin = previousOrigin;
++    }
++  }
++
+   handleWebSocketUpgrade(request: http.IncomingMessage, socket: Duplex, head: Buffer): void {
+     // HTTP no longer owns socket errors after handing off an upgrade.
+     socket.once("error", () => socket.destroy());
+@@ -342,7 +375,9 @@ export class RealtimeCallHandler {
+             if (initialized) {
+               return;
+             }
+-            if (providerName === "twilio" && frame.providerCallId !== callerMeta.callId) {
++            // Twilio and Plivo bind the stream token to the call that fetched the
++            // answer XML; Telnyx binds it to the dialed call control id instead.
++            if (providerName !== "telnyx" && frame.providerCallId !== callerMeta.callId) {
+               ws.close(1008, "Call identity does not match stream session");
+               return;
+             }
+diff --git a/extensions/voice-call/src/webhook/realtime-inbound-admission.test.ts b/extensions/voice-call/src/webhook/realtime-inbound-admission.test.ts
+index cd5313b..4c8f4fd 100644
+--- a/extensions/voice-call/src/webhook/realtime-inbound-admission.test.ts
++++ b/extensions/voice-call/src/webhook/realtime-inbound-admission.test.ts
+@@ -1,7 +1,10 @@
+ import { describe, expect, it, vi } from "vitest";
+ import { normalizeVoiceCallConfig } from "../config.js";
+ import type { NormalizedEvent, WebhookContext } from "../types.js";
+-import { acceptRealtimeInboundRequest } from "./realtime-inbound-admission.js";
++import {
++  acceptRealtimeInboundRequest,
++  getRealtimePlivoParams,
++} from "./realtime-inbound-admission.js";
+ 
+ describe("acceptRealtimeInboundRequest", () => {
+   it("admits an outsider only after callback event processing registers its provider call", async () => {
+@@ -56,3 +59,28 @@ describe("acceptRealtimeInboundRequest", () => {
+     expect(processEvents).toHaveBeenCalledWith([event]);
+   });
+ });
++
++describe("getRealtimePlivoParams", () => {
++  const ctx = (query: Record<string, string>, rawBody: string): WebhookContext => ({
++    headers: {},
++    rawBody,
++    url: "https://example.com/voice/webhook",
++    method: "POST",
++    query,
++  });
++
++  it("returns the form for a live answer fetch", () => {
++    const form = getRealtimePlivoParams(
++      ctx({ provider: "plivo", flow: "answer" }, "CallUUID=uuid-1&CallStatus=in-progress&Direction=inbound"),
++    );
++    expect(form?.get("CallUUID")).toBe("uuid-1");
++  });
++
++  it("skips status callbacks, transfer flows, and finished calls", () => {
++    expect(getRealtimePlivoParams(ctx({ flow: "hangup" }, "CallUUID=uuid-1"))).toBeNull();
++    expect(getRealtimePlivoParams(ctx({ flow: "xml-speak" }, "CallUUID=uuid-1"))).toBeNull();
++    expect(
++      getRealtimePlivoParams(ctx({ flow: "answer" }, "CallUUID=uuid-1&CallStatus=completed")),
++    ).toBeNull();
++  });
++});
+diff --git a/extensions/voice-call/src/webhook/realtime-inbound-admission.ts b/extensions/voice-call/src/webhook/realtime-inbound-admission.ts
+index 89f4d9e..1af8492 100644
+--- a/extensions/voice-call/src/webhook/realtime-inbound-admission.ts
++++ b/extensions/voice-call/src/webhook/realtime-inbound-admission.ts
+@@ -19,6 +19,16 @@ export function getRealtimeTwimlParams(ctx: WebhookContext): URLSearchParams | n
+     : null;
+ }
+ 
++// Plivo fetches the answer XML once per call leg; status and transfer flows stay on the classic path.
++export function getRealtimePlivoParams(ctx: WebhookContext): URLSearchParams | null {
++  if (ctx.query?.flow !== "answer") {
++    return null;
++  }
++  const form = new URLSearchParams(ctx.rawBody);
++  const callStatus = form.get("CallStatus");
++  return callStatus && isProviderStatusTerminal(callStatus) ? null : form;
++}
++
+ export async function acceptRealtimeInboundRequest(params: {
+   request: WebhookContext;
+   form: URLSearchParams;
+@@ -48,6 +58,6 @@ export async function acceptRealtimeInboundRequest(params: {
+     verifiedRequestKey: params.verifiedRequestKey,
+   });
+   await params.processEvents(parsed.events);
+-  const providerCallId = params.form.get("CallSid");
++  const providerCallId = params.form.get("CallSid") ?? params.form.get("CallUUID");
+   return Boolean(providerCallId && params.manager.getCallByProviderCallId(providerCallId));
+ }
+diff --git a/extensions/voice-call/src/webhook/stream-frame-adapter.test.ts b/extensions/voice-call/src/webhook/stream-frame-adapter.test.ts
+index 9a332c6..3a1f81c 100644
+--- a/extensions/voice-call/src/webhook/stream-frame-adapter.test.ts
++++ b/extensions/voice-call/src/webhook/stream-frame-adapter.test.ts
+@@ -1,7 +1,7 @@
+ import { describe, expect, it } from "vitest";
+ import { StreamFrameAdapter } from "./stream-frame-adapter.js";
+ 
+-function parseWith(provider: "twilio" | "telnyx") {
++function parseWith(provider: "twilio" | "telnyx" | "plivo") {
+   const adapter = new StreamFrameAdapter(provider);
+   return (frame: unknown) => adapter.parseInbound(JSON.stringify(frame));
+ }
+@@ -82,4 +82,60 @@ describe("StreamFrameAdapter", () => {
+       kind: "ignored",
+     });
+   });
++  it("parses Plivo start, media, playedStream acks, stop, and ignores junk", () => {
++    const parse = parseWith("plivo");
++
++    expect(
++      parse({
++        event: "start",
++        sequenceNumber: 0,
++        start: {
++          callId: "plivo-call-uuid",
++          streamId: "plivo-stream",
++          tracks: ["inbound"],
++          mediaFormat: { encoding: "audio/x-mulaw", sampleRate: 8000 },
++        },
++      }),
++    ).toEqual({ kind: "start", streamId: "plivo-stream", providerCallId: "plivo-call-uuid" });
++    expect(
++      parse({
++        event: "media",
++        streamId: "plivo-stream",
++        media: { track: "inbound", timestamp: "1705312200000", chunk: 1, payload: "AAA=" },
++      }),
++    ).toEqual({ kind: "media", payloadBase64: "AAA=", timestampMs: 1705312200000 });
++    expect(parse({ event: "playedStream", streamId: "plivo-stream", name: "audio-1" })).toEqual({
++      kind: "mark",
++      name: "audio-1",
++    });
++    expect(parse({ event: "stop" })).toEqual({ kind: "stop" });
++    expect(parse({ event: "start", start: { streamId: "plivo-stream" } })).toEqual({
++      kind: "ignored",
++    });
++    expect(parse({ event: "dtmf", dtmf: { digit: "1" } })).toEqual({ kind: "ignored" });
++    expect(parseWith("twilio")({ event: "playedStream", name: "audio-1" })).toEqual({
++      kind: "ignored",
++    });
++  });
++
++  it("serializes Plivo playAudio, clearAudio, and checkpoint frames with the stream id", () => {
++    const adapter = new StreamFrameAdapter("plivo");
++    adapter.parseInbound(
++      JSON.stringify({ event: "start", start: { callId: "plivo-call-uuid", streamId: "plivo-stream" } }),
++    );
++
++    expect(JSON.parse(adapter.serializeMedia("Zm9v"))).toEqual({
++      event: "playAudio",
++      media: { contentType: "audio/x-mulaw", sampleRate: 8000, payload: "Zm9v" },
++    });
++    expect(JSON.parse(adapter.serializeClear())).toEqual({
++      event: "clearAudio",
++      streamId: "plivo-stream",
++    });
++    expect(JSON.parse(adapter.serializeMark("audio-1"))).toEqual({
++      event: "checkpoint",
++      streamId: "plivo-stream",
++      name: "audio-1",
++    });
++  });
+ });
+diff --git a/extensions/voice-call/src/webhook/stream-frame-adapter.ts b/extensions/voice-call/src/webhook/stream-frame-adapter.ts
+index 6894eb3..f966a79 100644
+--- a/extensions/voice-call/src/webhook/stream-frame-adapter.ts
++++ b/extensions/voice-call/src/webhook/stream-frame-adapter.ts
+@@ -17,11 +17,18 @@ function parseTimestampMs(value: unknown): number | undefined {
+   return undefined;
+ }
+ 
++export type StreamFrameProvider = "twilio" | "telnyx" | "plivo";
++
++/**
++ * Normalizes carrier media-stream dialects. Twilio and Telnyx share the
++ * `media`/`clear`/`mark` vocabulary; Plivo sends `playAudio`/`clearAudio`/
++ * `checkpoint` and acknowledges a checkpoint with `playedStream`.
++ */
+ export class StreamFrameAdapter {
+   private streamSid: string | undefined;
+ 
+-  constructor(private readonly provider: "twilio" | "telnyx") {
+-    this.streamSid = provider === "twilio" ? "" : undefined;
++  constructor(private readonly provider: StreamFrameProvider) {
++    this.streamSid = provider === "telnyx" ? undefined : "";
+   }
+ 
+   /** Normalized inbound media stream frame. */
+@@ -33,8 +40,18 @@ export class StreamFrameAdapter {
+     switch (msg.event) {
+       case "start": {
+         const start = asOptionalObjectRecord(msg.start);
+-        const streamId = this.provider === "twilio" ? start?.streamSid : msg.stream_id;
+-        const providerCallId = this.provider === "twilio" ? start?.callSid : start?.call_control_id;
++        const streamId =
++          this.provider === "twilio"
++            ? start?.streamSid
++            : this.provider === "plivo"
++              ? start?.streamId
++              : msg.stream_id;
++        const providerCallId =
++          this.provider === "twilio"
++            ? start?.callSid
++            : this.provider === "plivo"
++              ? start?.callId
++              : start?.call_control_id;
+         if (
+           typeof streamId !== "string" ||
+           !streamId ||
+@@ -43,7 +60,7 @@ export class StreamFrameAdapter {
+         ) {
+           return { kind: "ignored" as const };
+         }
+-        if (this.provider === "twilio") {
++        if (this.provider !== "telnyx") {
+           this.streamSid = streamId;
+         }
+         return { kind: "start" as const, streamId, providerCallId };
+@@ -67,6 +84,16 @@ export class StreamFrameAdapter {
+           name: typeof mark?.name === "string" ? mark.name : undefined,
+         };
+       }
++      case "playedStream": {
++        // Plivo's acknowledgement that playback reached a checkpoint.
++        if (this.provider !== "plivo") {
++          return { kind: "ignored" as const };
++        }
++        return {
++          kind: "mark" as const,
++          name: typeof msg.name === "string" ? msg.name : undefined,
++        };
++      }
+       case "stop":
+         return { kind: "stop" as const };
+       case "error": {
+@@ -90,6 +117,12 @@ export class StreamFrameAdapter {
+   }
+ 
+   serializeMedia(payloadBase64: string): string {
++    if (this.provider === "plivo") {
++      return JSON.stringify({
++        event: "playAudio",
++        media: { contentType: "audio/x-mulaw", sampleRate: 8000, payload: payloadBase64 },
++      });
++    }
+     return JSON.stringify({
+       event: "media",
+       streamSid: this.streamSid,
+@@ -98,10 +131,16 @@ export class StreamFrameAdapter {
+   }
+ 
+   serializeClear(): string {
++    if (this.provider === "plivo") {
++      return JSON.stringify({ event: "clearAudio", streamId: this.streamSid });
++    }
+     return JSON.stringify({ event: "clear", streamSid: this.streamSid });
+   }
+ 
+   serializeMark(name: string): string {
++    if (this.provider === "plivo") {
++      return JSON.stringify({ event: "checkpoint", streamId: this.streamSid, name });
++    }
+     return JSON.stringify({ event: "mark", streamSid: this.streamSid, mark: { name } });
+   }
+ }
