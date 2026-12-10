@@ -1,3 +1,51 @@
+diff --git a/docs/plugins/voice-call/realtime-and-streaming.md b/docs/plugins/voice-call/realtime-and-streaming.md
+index 82e5ed7..8c07a54 100644
+--- a/docs/plugins/voice-call/realtime-and-streaming.md
++++ b/docs/plugins/voice-call/realtime-and-streaming.md
+@@ -23,7 +23,7 @@ audio mode per call.
+ 
+ Runtime behavior:
+ 
+-- `realtime.enabled` is supported for Twilio and Telnyx.
++- `realtime.enabled` is supported for Twilio, Telnyx, and Plivo. Plivo answers the call with a bidirectional `<Stream>` (8 kHz μ-law) bound to a one-time session token, and the stream start frame must carry the same `CallUUID` that fetched the answer XML.
+ - `realtime.provider` is optional. If unset, Voice Call selects the first configured realtime voice provider in provider priority order. Providers named in `realtime.providers` are discovered even when another provider is already active; plugin disablement and allow/deny rules still apply.
+ - Bundled realtime voice providers: Google Gemini Live (`google`) and OpenAI (`openai`), registered by their provider plugins.
+ - Provider-owned raw config lives under `realtime.providers.<providerId>`.
+@@ -419,8 +419,8 @@ options.
+ 
+ `streaming` connects Twilio Media Streams to a realtime transcription provider.
+ The classic streaming path requires `provider: "twilio"`; configuration with
+-Telnyx, Plivo, or mock is rejected. Telnyx live audio uses the separately
+-authenticated `realtime.enabled` path instead.
++Telnyx, Plivo, or mock is rejected. Telnyx and Plivo live audio use the
++separately authenticated `realtime.enabled` path instead.
+ 
+ Runtime behavior:
+ 
+diff --git a/extensions/voice-call/src/config.test.ts b/extensions/voice-call/src/config.test.ts
+index e318fac..3154652 100644
+--- a/extensions/voice-call/src/config.test.ts
++++ b/extensions/voice-call/src/config.test.ts
+@@ -149,7 +149,7 @@ describe("validateProviderConfig", () => {
+     "resolves %s config/environment credentials and rejects blank environment values",
+     (provider, values, env) => {
+       const fromConfig = { ...createBaseConfig(provider), [provider]: values };
+-      fromConfig.realtime.enabled = provider !== "plivo";
++      fromConfig.realtime.enabled = true;
+       fromConfig.inboundPolicy = "allowlist";
+       expect(validateProviderConfig(fromConfig)).toEqual(valid);
+       env.forEach((name, index) => vi.stubEnv(name, Object.values(values)[index]));
+@@ -239,10 +239,6 @@ describe("validateProviderConfig", () => {
+       { realtime: { enabled: true }, streaming: { enabled: true }, inboundPolicy: "allowlist" },
+       /cannot both be true/,
+     ],
+-    [
+-      { provider: "plivo", realtime: { enabled: true }, inboundPolicy: "allowlist" },
+-      /provider must.*realtime/,
+-    ],
+     [{ provider: "plivo", streaming: { enabled: true } }, /provider must.*streaming/],
+   ] as const)("rejects incompatible modes %j", (input, error) => {
+     const config = normalizeVoiceCallConfig({ ...createBaseConfig("twilio"), ...input });
 diff --git a/extensions/voice-call/src/config.ts b/extensions/voice-call/src/config.ts
 index f3c7eee..fd065f5 100644
 --- a/extensions/voice-call/src/config.ts
@@ -78,6 +126,35 @@ index 20bcc7d..b729b8a 100644
          const parsed = this.provider.parseWebhookEvent(ctx, {
            verifiedRequestKey: verification.verifiedRequestKey,
          });
+diff --git a/extensions/voice-call/src/webhook/realtime-handler.test.ts b/extensions/voice-call/src/webhook/realtime-handler.test.ts
+index 5841bd5..e0c2004 100644
+--- a/extensions/voice-call/src/webhook/realtime-handler.test.ts
++++ b/extensions/voice-call/src/webhook/realtime-handler.test.ts
+@@ -392,6 +392,24 @@ describe("RealtimeCallHandler path routing", () => {
+     );
+   });
+ 
++  it("answers Plivo calls with a bidirectional mu-law stream bound to a session token", () => {
++    const { handler } = makeCallHarness();
++    handler.setPublicUrl("https://public.example/voice/webhook");
++    const payload = handler.buildPlivoStreamPayload(
++      makeRequest("/voice/webhook", "127.0.0.1:3334"),
++      new URLSearchParams({ Direction: "inbound", From: "+15550001234", To: "+15550009999" }),
++      "plivo-call-uuid",
++    );
++
++    expect(payload.headers).toEqual({ "Content-Type": "text/xml" });
++    expect(payload.body).toContain(
++      '<Stream bidirectional="true" keepCallAlive="true" contentType="audio/x-mulaw;rate=8000">',
++    );
++    expect(payload.body).toMatch(
++      /wss:\/\/public\.example\/voice\/stream\/realtime\/[0-9a-f-]{36}<\/Stream>/,
++    );
++  });
++
+   it("normalizes Twilio outbound realtime directions", async () => {
+     const triggerGreeting = vi.fn();
+     const call = makeCallRecord("CA-outbound", { direction: "outbound" });
 diff --git a/extensions/voice-call/src/webhook/realtime-handler.ts b/extensions/voice-call/src/webhook/realtime-handler.ts
 index 2c6ee47..bc8a387 100644
 --- a/extensions/voice-call/src/webhook/realtime-handler.ts
